@@ -130,11 +130,7 @@ const runSnapshotLeaf = () => {
   return result.diagnostics;
 };
 
-const runNativeSnapshotLeaf = async (
-  cacheEnabled = false,
-  hasPreparedHtml = false,
-  includePaths?: string[],
-) => {
+const runNativeSnapshotLeaf = async (cacheEnabled = false, includePaths?: string[]) => {
   const partialFailures: string[] = [];
   let didReportCacheStats = false;
   const diagnostics = await runOxlint({
@@ -152,7 +148,7 @@ const runNativeSnapshotLeaf = async (
     },
   });
   expect(partialFailures).toEqual([]);
-  if (cacheEnabled) expect(didReportCacheStats).toBe(!hasPreparedHtml);
+  if (cacheEnabled) expect(didReportCacheStats).toBe(true);
   return diagnostics.filter((diagnostic) => diagnostic.rule === "no-array-index-as-key");
 };
 
@@ -2059,10 +2055,10 @@ ${SNAPSHOT_FILES["src/owner.js"].replace("load().then", `load(${argumentSource})
     "keeps the native-engine warning for ambiguous supported source extensions",
     async () => {
       const includePaths = ["src/leaf.js"];
-      expect(await runNativeSnapshotLeaf(true, false, includePaths)).toEqual([]);
+      expect(await runNativeSnapshotLeaf(true, includePaths)).toEqual([]);
       writeSnapshotFile("src/leaf.jsx", "export default () => null;");
       expect(runSnapshotLeaf()).toHaveLength(1);
-      expect(await runNativeSnapshotLeaf(true, false, includePaths)).toHaveLength(1);
+      expect(await runNativeSnapshotLeaf(true, includePaths)).toHaveLength(1);
     },
     OXLINT_SPAWN_TIMEOUT_MS,
   );
@@ -2188,18 +2184,21 @@ ${SNAPSHOT_FILES["src/owner.js"].replace("load().then", `load(${argumentSource})
     expect(runSnapshotLeaf()).toEqual([]);
   });
 
-  it("keeps prepared HTML outside source verdicts without a warm-cache claim", async () => {
+  it("keeps prepared HTML outside source verdicts while plain sources replay warm", async () => {
     writeSnapshotFile(
       "public/index.html",
       '<!doctype html><html><body><div id="root"></div></body></html>',
     );
-    expect(await runNativeSnapshotLeaf(true, true)).toEqual([]);
-    expect(await runNativeSnapshotLeaf(true, true)).toEqual([]);
+    expect(await runNativeSnapshotLeaf(true)).toEqual([]);
+    expect(lastNativeCacheHitCount).toBe(0);
+    expect(await runNativeSnapshotLeaf(true)).toEqual([]);
+    expect(lastNativeCacheHitCount).toBeGreaterThan(0);
     writeSnapshotFile(
       "public/index.html",
       '<!doctype html><html><body><script>JSON.parse = customDecoder;</script><div id="root"></div></body></html>',
     );
-    expect(await runNativeSnapshotLeaf(true, true)).toEqual([]);
+    expect(await runNativeSnapshotLeaf(true)).toEqual([]);
+    expect(await runNativeSnapshotLeaf()).toEqual([]);
   });
 
   it("certifies closed branch-selected transport defaults spread into the native JSON request", () => {
@@ -2636,14 +2635,14 @@ ${SNAPSHOT_FILES["src/owner.js"].replace("load().then", `load(${argumentSource})
   it("bypasses both lint cache layers after a new incoming consumer", async () => {
     writeSnapshotFile("src/cache-control.js", "export const stable = true;");
     const includePaths = ["src/leaf.js", "src/cache-control.js"];
-    expect(await runNativeSnapshotLeaf(true, false, includePaths)).toEqual([]);
-    expect(await runNativeSnapshotLeaf(true, false, includePaths)).toEqual([]);
+    expect(await runNativeSnapshotLeaf(true, includePaths)).toEqual([]);
+    expect(await runNativeSnapshotLeaf(true, includePaths)).toEqual([]);
     expect(lastNativeCacheHitCount).toBeGreaterThan(0);
     writeSnapshotFile(
       "src/other.js",
       'import React from "react"; import Leaf from "./leaf"; export const Other = props => <Leaf {...props} />;',
     );
-    expect(await runNativeSnapshotLeaf(true, false, includePaths)).toHaveLength(1);
+    expect(await runNativeSnapshotLeaf(true, includePaths)).toHaveLength(1);
   });
 });
 

@@ -84,6 +84,14 @@ export interface SidecarLintCache {
   readonly probeAt: (probeId: number) => SidecarDependencyProbe;
   /** Records a freshly-linted file's probe set + cross-file diagnostics. */
   readonly store: (fileKey: string, entry: SidecarFileEntry) => void;
+  /**
+   * Whether a previous scan found this exact file content unfingerprintable
+   * (a collector marked it uncacheable). Such a file re-lints every scan
+   * regardless, so its probe walk is skipped instead of repeated for nothing.
+   */
+  readonly isKnownUncacheable: (fileKey: string) => boolean;
+  /** Remembers that collecting this file's probes yielded no usable set. */
+  readonly markUncacheable: (fileKey: string) => void;
   /** Flushes this run's entries to disk (call once, after the lint pass). */
   readonly persist: () => void;
 }
@@ -99,6 +107,7 @@ interface PersistedRuleset {
   readonly updatedAtMs: number;
   readonly probes: ReadonlyArray<PersistedProbe>;
   readonly files: Record<string, PersistedFileEntry>;
+  readonly uncacheableFileKeys: ReadonlyArray<string>;
 }
 
 interface PersistedSidecarLintCache {
@@ -109,6 +118,7 @@ interface PersistedSidecarLintCache {
 interface DecodedRuleset {
   readonly probes: ReadonlyArray<SidecarDependencyProbe>;
   readonly files: ReadonlyMap<string, PersistedFileEntry>;
+  readonly uncacheableFileKeys: ReadonlySet<string>;
 }
 
 interface ProbeTable {
@@ -188,7 +198,13 @@ const decodeRuleset = (raw: unknown): DecodedRuleset | null => {
     }
     files.set(fileKey, { probeIds: rawEntry.probeIds, diagnostics: rawEntry.diagnostics });
   }
-  return { probes, files };
+  const uncacheableFileKeys = new Set<string>();
+  if (Array.isArray(raw.uncacheableFileKeys)) {
+    for (const fileKey of raw.uncacheableFileKeys) {
+      if (typeof fileKey === "string") uncacheableFileKeys.add(fileKey);
+    }
+  }
+  return { probes, files, uncacheableFileKeys };
 };
 
 const validateDiagnostics = (raw: ReadonlyArray<unknown>): ReadonlyArray<Diagnostic> | null => {
@@ -236,12 +252,14 @@ export const createSidecarLintCache = (
   const cacheFilePath = path.join(cacheDirectory, SIDECAR_LINT_CACHE_FILENAME);
   const table = createProbeTable();
   const entries = new Map<string, SidecarFileEntry>();
+  const uncacheableFileKeys = new Set<string>();
   // Per-id verification memo: `undefined` unanswered, else whether the
   // record's stored answer still matches the current tree.
   const validityById: Array<boolean | undefined> = [];
 
   const loaded = decodeRuleset(readPersistedRulesets(cacheFilePath)[rulesetHash]);
   if (loaded !== null) {
+    for (const fileKey of loaded.uncacheableFileKeys) uncacheableFileKeys.add(fileKey);
     const memoryIdByDiskId: number[] = [];
     for (const [fileKey, persistedEntry] of loaded.files) {
       const diagnostics = validateDiagnostics(persistedEntry.diagnostics);
@@ -274,6 +292,11 @@ export const createSidecarLintCache = (
       // kept on persist is the tail of insertion order.
       entries.delete(fileKey);
       entries.set(fileKey, entry);
+      uncacheableFileKeys.delete(fileKey);
+    },
+    isKnownUncacheable: (fileKey) => uncacheableFileKeys.has(fileKey),
+    markUncacheable: (fileKey) => {
+      if (!entries.has(fileKey)) uncacheableFileKeys.add(fileKey);
     },
     persist: () => {
       // Re-read so a sibling run writing a DIFFERENT ruleset bucket isn't
@@ -303,6 +326,11 @@ export const createSidecarLintCache = (
       }
       for (const [fileKey, entry] of entries) mergedEntries.set(fileKey, entry);
       const cappedEntries = [...mergedEntries].slice(-FILE_LINT_CACHE_MAX_FILE_COUNT);
+      const mergedUncacheableFileKeys = [
+        ...new Set([...(siblingBucket?.uncacheableFileKeys ?? []), ...uncacheableFileKeys]),
+      ]
+        .filter((fileKey) => !mergedEntries.has(fileKey))
+        .slice(-FILE_LINT_CACHE_MAX_FILE_COUNT);
 
       // Compact the written table to the records the kept entries reference,
       // numbered in first-use order.
@@ -324,7 +352,12 @@ export const createSidecarLintCache = (
           diagnostics: entry.diagnostics,
         };
       }
-      rulesets[rulesetHash] = { updatedAtMs: Date.now(), probes: writtenProbes, files };
+      rulesets[rulesetHash] = {
+        updatedAtMs: Date.now(),
+        probes: writtenProbes,
+        files,
+        uncacheableFileKeys: mergedUncacheableFileKeys,
+      };
 
       const prunedRulesets = Object.fromEntries(
         Object.entries(rulesets)
