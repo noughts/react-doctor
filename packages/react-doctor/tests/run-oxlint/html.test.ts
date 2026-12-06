@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vite-plus/test";
-import type { RunOxlintFileCoverage } from "@react-doctor/core";
+import type { Diagnostic, RunOxlintFileCoverage } from "@react-doctor/core";
 import { runOxlint } from "@react-doctor/core";
 import { buildTestProject } from "../regressions/_helpers.js";
 
@@ -38,19 +38,21 @@ describe("runOxlint HTML support", () => {
         ["---", "const serverWidth = window.innerWidth;", "---", "<p>{serverWidth}</p>"].join("\n"),
       );
       const cacheStats: number[][] = [];
-      const diagnostics = await runOxlint({
-        rootDirectory,
-        project: {
-          ...buildTestProject({ rootDirectory, framework: "nextjs" }),
-          hasThree: true,
-        },
-        includePaths: ["index.html", "server.ts", "html-sources/0.astro"],
-        includeTagDefaults,
-        perFileLintCacheEnabled: true,
-        onCacheStats: (cacheHitFileCount, totalConsideredFileCount) => {
-          cacheStats.push([cacheHitFileCount, totalConsideredFileCount]);
-        },
-      });
+      const runHtmlScan = () =>
+        runOxlint({
+          rootDirectory,
+          project: {
+            ...buildTestProject({ rootDirectory, framework: "nextjs" }),
+            hasThree: true,
+          },
+          includePaths: ["index.html", "server.ts", "html-sources/0.astro"],
+          includeTagDefaults,
+          perFileLintCacheEnabled: true,
+          onCacheStats: (cacheHitFileCount, totalConsideredFileCount) => {
+            cacheStats.push([cacheHitFileCount, totalConsideredFileCount]);
+          },
+        });
+      const diagnostics = await runHtmlScan();
 
       const browserGlobalFiles = diagnostics
         .filter((diagnostic) => diagnostic.rule === "no-unguarded-browser-global-at-module-scope")
@@ -68,7 +70,17 @@ describe("runOxlint HTML support", () => {
         }),
       );
       expect(diagnostics.some((diagnostic) => diagnostic.rule === "parse-error")).toBe(false);
-      expect(cacheStats).toEqual([]);
+      const sortDiagnostics = (unsorted: ReadonlyArray<Diagnostic>) =>
+        unsorted.toSorted((left, right) =>
+          `${left.filePath}:${left.offset}:${left.rule}`.localeCompare(
+            `${right.filePath}:${right.offset}:${right.rule}`,
+          ),
+        );
+      expect(sortDiagnostics(await runHtmlScan())).toEqual(sortDiagnostics(diagnostics));
+      expect(cacheStats).toEqual([
+        [0, 3],
+        [1, 3],
+      ]);
     },
   );
 

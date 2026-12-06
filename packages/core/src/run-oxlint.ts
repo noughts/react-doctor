@@ -215,11 +215,13 @@ const collectSidecarProbesForFiles = async (input: {
 
   // Warm pool workers hold the plugin (whose collectors these are) and its
   // filesystem memos, so the probe walk is sharded across them like lint
-  // batches; the parent only interns the returned traces. The parent starts
-  // on the chunks at once, and pool workers join only after every lint batch
-  // has been handed out, so a probe job never takes a slot a lint batch is
-  // waiting for. A chunk whose job fails for any reason is collected
-  // in-process instead, so the stored probe sets are identical either way —
+  // batches; the parent only interns the returned traces. The parent and the
+  // pool workers both join only after every lint batch has been handed out:
+  // a probe job never takes a slot a lint batch is waiting for, and the
+  // parent's in-process walk never competes with dispatching and draining
+  // those batches (on a 4-core tldraw scan it held the main thread for
+  // ~11 s). A chunk whose job fails for any reason is collected in-process
+  // instead, so the stored probe sets are identical either way —
   // only where the work ran differs.
   const pooled = input.pooled;
   if (pooled === null || input.files.length < OXLINT_POOLED_MIN_FILES_PER_BATCH) {
@@ -275,9 +277,8 @@ const collectSidecarProbesForFiles = async (input: {
       }
     }
   };
-  const parentLane = runParentLane();
   await pooled.allLintBatchesStarted;
-  await Promise.all([parentLane, ...Array.from({ length: pooled.workerCount }, runPoolLane)]);
+  await Promise.all([runParentLane(), ...Array.from({ length: pooled.workerCount }, runPoolLane)]);
   return probeIdsByFile;
 };
 
@@ -299,7 +300,12 @@ const storeSidecarEntries = (input: {
       const cacheKey = input.cacheKeyByFile.get(file);
       if (cacheKey === undefined) continue;
       const probeIds = pass.probeIdsByFile.get(file);
-      if (probeIds === undefined || probeIds === null) continue;
+      if (probeIds === undefined) continue;
+      if (probeIds === null) {
+        input.sidecarCache.markUncacheable(cacheKey);
+        didStoreAnyEntry = true;
+        continue;
+      }
       input.sidecarCache.store(cacheKey, {
         probeIds,
         diagnostics: diagnosticsByFile.get(file) ?? [],
@@ -630,7 +636,6 @@ export const runOxlint = async (options: RunOxlintOptions): Promise<Diagnostic[]
     const stencilClassicJsxFiles =
       stencilSnapshotFiles && stockProviderLintFiles(stencilSnapshotFiles);
     options.onReactStateProviderSnapshot?.(reactStateProviderSnapshot);
-    const hasPreparedFiles = preparedLintSources.sourcePathByLintPath.size > 0;
     const lintProject =
       !project.hasThree && preparedLintSources.hasThreeModuleImport
         ? { ...project, hasThree: true }
@@ -710,13 +715,17 @@ export const runOxlint = async (options: RunOxlintOptions): Promise<Diagnostic[]
         sizeByFile.set(lintPath, sizeBytes);
       }
     }
-    const buildFileBatches = (passBaseArgs: string[], passFiles: string[]): string[][] =>
+    const buildFileBatches = (
+      passBaseArgs: string[],
+      passFiles: string[],
+      shouldSpreadAcrossWorkers = true,
+    ): string[][] =>
       sizeByFile !== null
         ? planLintBatches({
             baseArgs: passBaseArgs,
             files: passFiles,
             sizeByFile,
-            pooledWorkerCount,
+            pooledWorkerCount: shouldSpreadAcrossWorkers ? pooledWorkerCount : undefined,
           })
         : batchIncludePaths(passBaseArgs, passFiles);
 
@@ -732,6 +741,7 @@ export const runOxlint = async (options: RunOxlintOptions): Promise<Diagnostic[]
       files: string[],
       fileProgress: ((scannedFileCount: number, totalFileCount: number) => void) | undefined,
       onAllBatchesStarted?: () => void,
+      shouldSpreadAcrossWorkers = true,
     ): Promise<{
       diagnostics: Diagnostic[];
       analyzedFiles: ReadonlyArray<string>;
@@ -756,7 +766,7 @@ export const runOxlint = async (options: RunOxlintOptions): Promise<Diagnostic[]
       };
       const passConfigPath = path.join(configDirectory, configFileName);
       const passBaseArgs = makeBaseArgs(passConfigPath);
-      const passFileBatches = buildFileBatches(passBaseArgs, files);
+      const passFileBatches = buildFileBatches(passBaseArgs, files, shouldSpreadAcrossWorkers);
       let analyzedFiles: ReadonlyArray<string> = [];
       const spawnPass = () => {
         analyzedFiles = [];
@@ -830,8 +840,7 @@ export const runOxlint = async (options: RunOxlintOptions): Promise<Diagnostic[]
       !project.hasReactCompiler &&
       project.hasReactCompilerLintPlugin !== true &&
       extendsPaths.length === 0 &&
-      userPlugins.length === 0 &&
-      !hasPreparedFiles;
+      userPlugins.length === 0;
 
     if (useFileLintCache) {
       const rulesetHash = computeRulesetHash({
@@ -842,6 +851,11 @@ export const runOxlint = async (options: RunOxlintOptions): Promise<Diagnostic[]
         respectInlineDisables,
       });
       const cache = createFileLintCache(resolveReactDoctorCacheDir(rootDirectory), rulesetHash);
+
+      // HTML / Astro sources lint through generated stand-ins whose
+      // diagnostics are source-mapped back, so they always re-lint fresh and
+      // only the plain sources around them replay from the cache.
+      const preparedSourceFiles = new Set(preparedLintSources.sourcePathByLintPath.values());
 
       // Partition candidates by content hash. An unreadable file (no hash) is
       // treated as a miss and re-linted. Hashing reads every candidate's whole
@@ -857,6 +871,10 @@ export const runOxlint = async (options: RunOxlintOptions): Promise<Diagnostic[]
       const replayedDiagnostics: Diagnostic[] = [];
       let hashSliceStartedAt = performance.now();
       for (const candidateFile of candidateFiles) {
+        if (preparedSourceFiles.has(candidateFile)) {
+          missFiles.push(candidateFile);
+          continue;
+        }
         const absoluteCandidatePath = path.resolve(rootDirectory, candidateFile);
         const contentHash = hashFileContents(absoluteCandidatePath);
         if (contentHash === null) {
@@ -878,6 +896,12 @@ export const runOxlint = async (options: RunOxlintOptions): Promise<Diagnostic[]
         }
       }
       const cacheHitFileCount = candidateFiles.length - missFiles.length;
+      const missFileSet = new Set(missFiles);
+      const missLintFiles = lintFiles.filter((lintFile) =>
+        missFileSet.has(
+          preparedLintSources.sourcePathByLintPath.get(path.resolve(lintFile)) ?? lintFile,
+        ),
+      );
 
       // The cross-file sidecar over the cache hits. The enabled sidecar rules
       // split by whether the plugin ships a dependency collector for them:
@@ -906,7 +930,14 @@ export const runOxlint = async (options: RunOxlintOptions): Promise<Diagnostic[]
       const unboundedSidecarRuleIds = enabledSidecarRuleIds.filter(
         (ruleId) => !CROSS_FILE_DEPENDENCY_COLLECTORS.has(ruleId),
       );
-      const useSidecarCache = sidecarLintCacheEnabled && boundedSidecarRuleIds.length > 0;
+      // Projects with HTML / Astro sources keep their cross-file rules
+      // always-fresh: before the per-file cache covered them they never paid
+      // the cold-scan dependency-probe walk, which on a 5,500-file monorepo
+      // (mantine) costs 4x the lint itself, so only the per-file layer is new.
+      const useSidecarCache =
+        sidecarLintCacheEnabled &&
+        boundedSidecarRuleIds.length > 0 &&
+        preparedSourceFiles.size === 0;
 
       const sidecarCache = useSidecarCache
         ? createSidecarLintCache(
@@ -975,26 +1006,57 @@ export const runOxlint = async (options: RunOxlintOptions): Promise<Diagnostic[]
       // and a stale cross-file verdict still can't be served (hits replay
       // only behind matching dependency probes, misses ran the cross-file
       // rules in the full pass).
-      let fullResult: Awaited<ReturnType<typeof runConfigOverFiles>>;
-      try {
-        fullResult = await runConfigOverFiles(
-          (overrides) =>
-            buildConfig({
-              extendsPaths: [],
-              disableReactHooksJsPlugin: overrides.disableReactHooksJsPlugin,
-            }),
-          "oxlintrc.full.json",
-          missFiles,
-          options.onFileProgress &&
-            ((scannedFileCount) =>
-              options.onFileProgress?.(scannedFileCount, candidateFiles.length)),
-          allMissLintBatchesStarted.resolve,
+      // The three passes touch disjoint inputs on a frozen tree, so they run
+      // concurrently and share the worker pool instead of idling it between
+      // sequential awaits. Progress sums every pass's scanned count. The
+      // unbounded sidecar runs a handful of rules at ~1 ms per file, so its
+      // batches stay at the mandatory count: spreading it across workers only
+      // multiplied the per-job setup cost.
+      let fullScannedFileCount = 0;
+      let boundedSidecarScannedFileCount = 0;
+      let sidecarReplayedFileCount = 0;
+      const reportCombinedProgress = (): void =>
+        options.onFileProgress?.(
+          fullScannedFileCount + sidecarReplayedFileCount + boundedSidecarScannedFileCount,
+          candidateFiles.length,
         );
-      } finally {
-        allMissLintBatchesStarted.resolve();
-      }
-      const missFileSet = new Set(missFiles);
+      const fullResultTask = runConfigOverFiles(
+        (overrides) =>
+          buildConfig({
+            extendsPaths: [],
+            disableReactHooksJsPlugin: overrides.disableReactHooksJsPlugin,
+          }),
+        "oxlintrc.full.json",
+        missLintFiles,
+        options.onFileProgress &&
+          ((scannedFileCount) => {
+            fullScannedFileCount = scannedFileCount;
+            reportCombinedProgress();
+          }),
+        allMissLintBatchesStarted.resolve,
+      ).finally(() => allMissLintBatchesStarted.resolve());
       const hitFiles = candidateFiles.filter((candidateFile) => !missFileSet.has(candidateFile));
+      const unboundedSidecarResultTask =
+        useSidecarCache && unboundedSidecarRuleIds.length > 0
+          ? runConfigOverFiles(
+              () =>
+                buildConfig({
+                  extendsPaths: [],
+                  ruleSelection: "sidecar",
+                  sidecarRuleIdFilter: new Set(unboundedSidecarRuleIds),
+                }),
+              "oxlintrc.sidecar-unbounded.json",
+              hitFiles,
+              undefined,
+              undefined,
+              false,
+            )
+          : Promise.resolve({
+              diagnostics: [],
+              analyzedFiles: [],
+              didDropReactHooksJsPlugin: false,
+              hadPartialFailure: false,
+            });
 
       // Split the hit files into replays and sidecar re-lints by re-answering
       // each stored probe against the current tree. Source-file answers are
@@ -1024,12 +1086,17 @@ export const runOxlint = async (options: RunOxlintOptions): Promise<Diagnostic[]
       }
 
       // Same overlap as `missProbesTask`: collect the re-lint set's probes
-      // while the bounded sidecar pass awaits its child processes.
+      // while the bounded sidecar pass awaits its child processes. Files whose
+      // unchanged content already proved unfingerprintable skip the walk —
+      // it would only yield no probe set again.
       const sidecarProbesTask =
         sidecarCache === null
           ? null
           : collectSidecarProbesForFiles({
-              files: sidecarLintFiles,
+              files: sidecarLintFiles.filter((sidecarLintFile) => {
+                const cacheKey = cacheKeyByFile.get(sidecarLintFile);
+                return cacheKey === undefined || !sidecarCache.isKnownUncacheable(cacheKey);
+              }),
               rootDirectory,
               boundedSidecarRuleIds,
               probeAnswers,
@@ -1037,16 +1104,11 @@ export const runOxlint = async (options: RunOxlintOptions): Promise<Diagnostic[]
               pooled: pooledProbeCollection,
             });
       // Replayed files are completed work: without them in the numerator the
-      // spinner stalls at missFiles + sidecarLintFiles of candidateFiles, and
-      // an all-replayed pass (empty sidecarLintFiles) would never tick at all.
-      const sidecarReplayedFileCount = hitFiles.length - sidecarLintFiles.length;
-      if (sidecarReplayedFileCount > 0) {
-        options.onFileProgress?.(
-          missFiles.length + sidecarReplayedFileCount,
-          candidateFiles.length,
-        );
-      }
-      const boundedSidecarResult = await runConfigOverFiles(
+      // spinner stalls short of candidateFiles, and an all-replayed pass
+      // (empty sidecarLintFiles) would never tick at all.
+      sidecarReplayedFileCount = hitFiles.length - sidecarLintFiles.length;
+      if (sidecarReplayedFileCount > 0) reportCombinedProgress();
+      const boundedSidecarResultTask = runConfigOverFiles(
         () =>
           buildConfig({
             extendsPaths: [],
@@ -1056,31 +1118,16 @@ export const runOxlint = async (options: RunOxlintOptions): Promise<Diagnostic[]
         "oxlintrc.sidecar.json",
         sidecarLintFiles,
         options.onFileProgress &&
-          ((scannedFileCount) =>
-            options.onFileProgress?.(
-              missFiles.length + sidecarReplayedFileCount + scannedFileCount,
-              candidateFiles.length,
-            )),
+          ((scannedFileCount) => {
+            boundedSidecarScannedFileCount = scannedFileCount;
+            reportCombinedProgress();
+          }),
       );
-      const unboundedSidecarResult =
-        useSidecarCache && unboundedSidecarRuleIds.length > 0
-          ? await runConfigOverFiles(
-              () =>
-                buildConfig({
-                  extendsPaths: [],
-                  ruleSelection: "sidecar",
-                  sidecarRuleIdFilter: new Set(unboundedSidecarRuleIds),
-                }),
-              "oxlintrc.sidecar-unbounded.json",
-              hitFiles,
-              undefined,
-            )
-          : {
-              diagnostics: [],
-              analyzedFiles: [],
-              didDropReactHooksJsPlugin: false,
-              hadPartialFailure: false,
-            };
+      const [fullResult, boundedSidecarResult, unboundedSidecarResult] = await Promise.all([
+        fullResultTask,
+        boundedSidecarResultTask,
+        unboundedSidecarResultTask,
+      ]);
 
       const freshCacheableDiagnostics: Diagnostic[] = [];
       for (const diagnostic of fullResult.diagnostics) {

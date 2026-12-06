@@ -82,6 +82,27 @@ const answerFromProbes =
     probes.find((probe) => probe.kind === kind && probe.path === probePath)?.answer ?? "absent";
 
 describe("createSidecarLintCache", () => {
+  it("remembers unfingerprintable file keys until an entry is stored for them", () => {
+    const root = makeCacheDir();
+    const cache = createSidecarLintCache(root, "uncacheable-memo");
+    cache.markUncacheable("unbounded hash");
+    cache.persist();
+
+    const reloaded = createSidecarLintCache(root, "uncacheable-memo");
+    expect(reloaded.isKnownUncacheable("unbounded hash")).toBe(true);
+    expect(reloaded.isKnownUncacheable("other hash")).toBe(false);
+    expect(reloaded.lookup("unbounded hash")).toBeNull();
+    expect(createSidecarLintCache(root, "other-ruleset").isKnownUncacheable("unbounded hash")).toBe(
+      false,
+    );
+
+    reloaded.store("unbounded hash", { diagnostics: [diagnostic()], probeIds: [] });
+    reloaded.persist();
+    const restored = createSidecarLintCache(root, "uncacheable-memo");
+    expect(restored.isKnownUncacheable("unbounded hash")).toBe(false);
+    expect(restored.lookup("unbounded hash")?.diagnostics).toHaveLength(1);
+  });
+
   it("invalidates a cached diagnostic when a byte-identical package link moves", () => {
     const root = makeCacheDir();
     const first = path.join(root, "first");
